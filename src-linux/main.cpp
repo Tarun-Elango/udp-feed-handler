@@ -161,7 +161,7 @@ int main() {
   addr.sin_family = AF_INET;
   addr.sin_port = htons(9000); // host to net
   addr.sin_addr.s_addr =
-  htonl(INADDR_LOOPBACK); // hot to net long, loopback to 127.0.0.1
+  htonl(INADDR_ANY); // hot to net long, loopback to 127.0.0.1
 
   // bind socket addr to socket
   if (::bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
