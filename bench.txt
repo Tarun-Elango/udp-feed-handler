@@ -1,0 +1,22 @@
+run 1 - simple packet struct, simple sender / receiver, simple UDP loop
+received: 50000 | dropped: 0 | total_ns: 161102125 | avg_ns: 3222.11
+
+run 2 : 64B shared packet 64B aligned, using common buffer in stack without copying
+received: 50000 | gaps: 0 | corrupted: 0 | total_ns: 160199500 | avg_ns: 3204.05
+
+run 3: pre allocation 4,096 slots, all touched so no faults, using vector in heap  
+Note: 
+received: 5000000 | gaps: 0 | corrupted: 0 | total_ns: 14423923709 | avg_ns: 2884.79
+
+run 4: using ring buffer, 2 cons/prod threads, consumer busy spin
+received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 2514.58 | avg_internal_lat_ns: 153.971 | avg_e2e_lat_ns: 12794.5
+
+with rigtorps cache trick - reducing cross core cache misses. 
+received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 2510.81 | avg_internal_lat_ns: 104.193 | avg_e2e_lat_ns: 9181.47
+thoughts
+avg packet 2500ns
+- 120ns from recv to consumer reading 
+- 2380ns for sendto, os loopback udp, and recvfrom code  + user to kernel/kernel to user transition
+
+run 5:
+
