@@ -241,7 +241,7 @@ int main() {
             // #else
             //     this_thread::yield();
             // #endif
-          cpu_relax(); 
+          // cpu_relax(); 
         continue;
         }
 
