@@ -22,7 +22,7 @@ int main(){
     sockaddr_in dest{};
     dest.sin_family = AF_INET;
     dest.sin_port = htons(9000);
-    inet_pton(AF_INET, "127.0.0.1", &dest.sin_addr);
+    inet_pton(AF_INET, "172.31.33.173", &dest.sin_addr);
 
     constexpr uint64_t NUM_PACKETS = 5000000;
 
