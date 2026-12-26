@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
@@ -149,6 +150,8 @@ private:
 int main() {
     BufferPool pool(POOL_SIZE);
     RingBuffer<uint32_t, POOL_SIZE> ring;
+    constexpr size_t MAX_SAMPLES = 5'000'000;
+    vector<uint64_t> latencies(MAX_SAMPLES, 0);
 
   // create udp socket
   int sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -266,6 +269,9 @@ int main() {
             const uint64_t e2e_lat = parsed_ts - pkt->timestamp_ns;
             total_internal_lat_ns += internal_lat;
             total_e2e_lat_ns += e2e_lat;
+            if (count <= latencies.size()) {
+                latencies[count - 1] = internal_lat;
+            }
 
             if (pkt->seq >= 5000000) {
                     const uint64_t total_ns = parsed_ts - start;
@@ -276,12 +282,23 @@ int main() {
                     const double avg_e2e_ns =
                         static_cast<double>(total_e2e_lat_ns) / count;
 
+                    const size_t n = min<size_t>(count, latencies.size());
+                    sort(latencies.begin(), latencies.begin() + n);
+                    const uint64_t p50_ns  = latencies[(n - 1) * 50 / 100];
+                    const uint64_t p99_ns  = latencies[(n - 1) * 99 / 100];
+                    const uint64_t p999_ns = latencies[(n - 1) * 999 / 1000];
+                    const uint64_t max_ns  = latencies[n - 1];
+
                     cout << "received: " << count
                          << " | gaps: " << gaps
                          << " | corrupted: " << corrupted
                          << " | ring_full_spins: " << ring_full_sings.load(memory_order_relaxed)
                          << " | inter_pkt_ns: " << inter_pkt_ns
                          << " | avg_internal_lat_ns: " << avg_internal_ns
+                         << " | p50_ns: " << p50_ns
+                         << " | p99_ns: " << p99_ns
+                         << " | p99.9_ns: " << p999_ns
+                         << " | max_ns: " << max_ns
                          << " | avg_e2e_lat_ns(invalid/ignore): " << avg_e2e_ns << "\n";
                     done = true;
                 }
