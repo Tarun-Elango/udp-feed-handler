@@ -18,5 +18,11 @@ avg packet 2500ns
 - 120ns from recv to consumer reading 
 - 2380ns for sendto, os loopback udp, and recvfrom code  + user to kernel/kernel to user transition
 
-run 5:
+----------
+different machines
 
+run 1:
+received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 1536.4 | avg_internal_lat_ns: 238.668 | avg_e2e_lat_ns: 1.02415e+09
+
+run 2: pinning thread to core
+received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 1599.75 | avg_internal_lat_ns: 241.178 | avg_e2e_lat_ns: 9.28984e+08

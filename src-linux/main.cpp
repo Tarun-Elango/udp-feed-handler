@@ -13,14 +13,25 @@
 #include <unistd.h>
 #include <vector>
 #include "packet.hpp"
+#include <pthread.h>
+#include <sched.h>
+
+static void pin_thread_to_core(int core_id) {
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(core_id, &cpuset);
+    int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    if (rc != 0) {
+      std::cerr << "Failed to pin thread to core " << core_id << ": " << rc << "\n";
+    }
+}
 using namespace std;
 // linux,
 // recvfrom() on eth1
 // pin thread to core, batch recv + + SO_BUSY_POLL
 // dpdk 
 // bench full burst + occational burst 
-
-#if defined(__aarch64__)|| defined(__arm64__)
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
 constexpr size_t CACHE_LINE_SIZE = 128;
 #else
 constexpr size_t CACHE_LINE_SIZE = 64;
@@ -178,6 +189,7 @@ int main() {
   atomic<uint64_t> ring_full_sings{0};
 
   thread producer([&]{
+      pin_thread_to_core(1);
      constexpr size_t POOL_MASK = POOL_SIZE -1; //used for loop instead of %
      size_t write_idx = 0;
 
@@ -208,6 +220,8 @@ int main() {
   });
 
   thread consumer([&]{
+
+          pin_thread_to_core(2);
     uint64_t count = 0;
     uint64_t start = 0;
     uint64_t gaps = 0;
@@ -219,12 +233,13 @@ int main() {
         uint32_t slot_idx = 0;
         if (!ring.try_peek(slot_idx)){
             // this_thread::yield(); // give back cpu
-            #if defined(__aarch64__) || defined(__arm64__)
-                asm volatile("yield" ::: "memory"); // ARM64 CPU hint (~1-5 ns, no syscall)
-            #else
-                this_thread::yield();
-            #endif
-            continue;
+            // #if defined(__aarch64__) || defined(__arm64__)
+            //     asm volatile("yield" ::: "memory"); // ARM64 CPU hint (~1-5 ns, no syscall)
+            // #else
+            //     this_thread::yield();
+            // #endif
+          cpu_relax(); 
+        continue;
         }
 
         const PacketSlot& slot = pool[slot_idx];
@@ -267,7 +282,7 @@ int main() {
                          << " | ring_full_spins: " << ring_full_sings.load(memory_order_relaxed)
                          << " | inter_pkt_ns: " << inter_pkt_ns
                          << " | avg_internal_lat_ns: " << avg_internal_ns
-                         << " | avg_e2e_lat_ns: " << avg_e2e_ns << "\n";
+                         << " | avg_e2e_lat_ns(invalid/ignore): " << avg_e2e_ns << "\n";
                     done = true;
                 }
             }
