@@ -19,7 +19,6 @@ enum class MsgType : uint16_t {
   Trade = 1,
   Quote = 2,
 };
-
 struct alignas(64) MarketPacket { // place each obj at place divisble by 64
   uint64_t seq;
   uint64_t timestamp_ns;
@@ -30,7 +29,10 @@ struct alignas(64) MarketPacket { // place each obj at place divisble by 64
   uint16_t msg_type;
   u_int16_t version;
   u_int8_t side;        // b or s
-  uint8_t reserved[23]; // mostly for padding to fill 64 bytes
+  uint8_t pad[7];
+  uint64_t recv_ts;
+  int32_t recv_len;
+  uint8_t reserved[4]; // mostly for padding to fill 64 bytes
 };
 
 static_assert(sizeof(MarketPacket) == 64,
