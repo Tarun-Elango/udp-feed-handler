@@ -31,3 +31,4 @@ received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 
 received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 1692.43 | avg_internal_lat_ns: 257.063 | p50_ns: 235 | p99_ns: 354 | p99.9_ns: 445 | max_ns: 25192 | avg_e2e_lat_ns(invalid/ignore): 8.8416e+08
 
 run 3: move packet to ring buffer, marketpacket has the extra info instead of PacketSlot,  batch recv + + SO_BUSY_POLL
+received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 1526.74 | avg_internal_lat_ns: 357.122 | p50_ns: 314 | p99_ns: 838 | p99.9_ns: 1027 | max_ns: 18207 | avg_e2e_lat_ns(invalid/ignore): 3.68931e+12
