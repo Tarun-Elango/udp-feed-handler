@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iostream>
 #include <netinet/in.h> // IPPROTO_UDP
+#include <sys/types.h>
 #include <vector>
 
 #include <rte_byteorder.h>
@@ -20,6 +21,11 @@
 #include <rte_udp.h>
 
 #include "packet.hpp"
+#include "rte_mbuf_core.h"
+
+// linux
+// g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra src-linux/main.cpp -o
+// handler dpdk bench full burst + occational burst
 
 static void pin_thread_to_core(int core_id) {
   cpu_set_t cpuset;
@@ -34,14 +40,15 @@ static void pin_thread_to_core(int core_id) {
 using namespace std;
 constexpr uint16_t LISTEN_PORT = 9000;
 constexpr uint16_t RX_RING_SIZE = 1024;
-constexpr uint16_t TX_RING_SIZE = 1024;
-constexpr uint32_t NUM_BUFS = 8191; // 2^13 - 1
+constexpr uint16_t TX_RING_SIZE = 1024; // dummy not neede
+constexpr uint32_t NUM_BUFS = 8191;     // 2^13 - 1
 constexpr uint32_t MBUF_CACHE_SIZE = 250;
+constexpr uint16_t BURST_SIZE = 32;
 
+static atomic<bool> g_running{true};
 
-// linux
-// g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra src-linux/main.cpp -o
-// handler dpdk bench full burst + occational burst
+static void handle_signal(int) { g_running.store(false, memory_order_relaxed); }
+
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
 constexpr size_t CACHE_LINE_SIZE = 128;
 #else
@@ -188,6 +195,127 @@ private:
 // private:
 //     vector<PacketSlot> slots_;
 // };
+
+struct AppContext {
+  RingBuffer<PacketSlot, POOL_SIZE>;
+  vector<uint64_t> &latencies;
+  atomic<uint64_t> &ring_full_spins;
+  uint16_t port_id;
+};
+
+// we get raw bytes hence
+// input: raw buffer, udp port input, output ptr pointed at market place bytes ,
+// output len
+// summary: take raw frames, check all is good and put the payload ptr to the
+// udp payload
+static inline bool extract_udp_payload(rte_mbuf *m, uint16_t target_port,
+                                       const uint8_t *&out_payload,
+                                       uint16_t &out_len) {
+  const uint16_t data_len = rte_pktmbuf_data_len(m);
+  if (data_len <
+      sizeof(rte_ether_hdr) + sizeof(rte_ipv4_hdr) + sizeof(rte_udp_hdr)) {
+    return false;
+  }
+
+  // 1 check ethernet header = ipv4
+  const auto *eth = rte_pktmbuf_mtod(m, const rte_ether_hdr *);
+  if (eth->ether_type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
+    return false;
+  }
+
+  // 2. ipv4 header = udp
+  const auto *ip =
+      rte_pktmbuf_mtod_offset(m, const rte_ipv4_hdr *, sizeof(rte_ether_hdr));
+  if (ip->next_proto_id != IPPROTO_UDP) {
+    return false;
+  }
+  const uint16_t ip_hdr_len = rte_ipv4_hdr_len(ip);
+  const size_t udp_offset = sizeof(rte_ether_hdr) + ip_hdr_len;
+  if (ip_hdr_len < sizeof(rte_ipv4_hdr) ||
+      data_len < udp_offset + sizeof(rte_udp_hdr)) {
+    return false;
+  }
+
+  // 3.udp header -> musbt be port 9000
+  const auto *udp = rte_pktmbuf_mtod_offset(m, const rte_udp_hdr *, udp_offset);
+  if (udp->dst_port != rte_cpu_to_be_16(target_port)) {
+    return false;
+  }
+
+  const uint16_t udp_len = rte_be_to_cpu_16(udp->dgram_len);
+  if (udp_len < sizeof(rte_udp_hdr)) {
+    return false;
+  }
+  const uint16_t payload_len = udp_len - sizeof(rte_udp_hdr);
+  const size_t payload_offset = udp_offset + sizeof(rte_udp_hdr);
+  if (data_len < payload_offset + payload_len) {
+    return false;
+  }
+
+  // pointer inside the dpdk buffer to the payload
+  out_payload = rte_pktmbuf_mtod_offset(m, const uint8_t *, payload_offset);
+  out_len = payload_len;
+  return true;
+}
+
+// configure the secondary ENA NIC with 1 rx queue(connect rx queue in user
+// space to nix ), add to our hugepage buffer pool and receives packets
+static bool init_dpdk_port(uint16_t port_id, rte_mempool *mbuf_pool) {
+  rte_eth_conf port_conf{}; // ENA safe default
+
+  uint16_t nb_rxd = RX_RING_SIZE;
+  uint16_t nb_txd = TX_RING_SIZE;
+  if (rte_eth_dev_configure(port_id, 1, 1, &port_conf) < 0) {
+    cerr << "rte_eth_dev_configure failed\n";
+    return false;
+  }
+  // adjust ena nic's limits
+  if (rte_eth_dev_adjust_nb_rx_tx_desc(port_id, &nb_rxd, &nb_txd) < 0) {
+    cerr << "rte_eth_dev_adjust_nb_rx_tx_desc failed\n";
+    return false;
+  }
+
+  const int socket_id = rte_eth_dev_socket_id(port_id);
+  if (rte_eth_rx_queue_setup(port_id, 0, nb_rxd, socket_id, nullptr,
+                             mbuf_pool) < 0) {
+    cerr << "rte_eth_rx_queue_setup failed\n";
+    return false;
+  }
+
+  // setup simple tx
+  if (rte_eth_tx_queue_setup(port_id, 0, nb_txd, socket_id, nullptr) < 0) {
+    cerr << "rte_eth_tx_queue_setup failed\n";
+    return false;
+  }
+
+  // start the NIC
+  if (rte_eth_dev_start(port_id) < 0) {
+    cerr << "rte_eth_dev_start failed\n";
+    return false;
+  }
+
+  // print mac address of NIC
+  rte_ether_addr mac{};
+  rte_eth_macaddr_get(port_id, &mac);
+  printf("DPDK port %u started | MAC %02x:%02x:%02x:%02x:%02x:%02x | listening "
+         "UDP:%u\n",
+         port_id, mac.addr_bytes[0], mac.addr_bytes[1], mac.addr_bytes[2],
+         mac.addr_bytes[3], mac.addr_bytes[4], mac.addr_bytes[5], LISTEN_PORT);
+  return true;
+}
+
+// pool NIC, batch 32 packets, copiers the MarketPacket to ringbufer,
+// returns the buffer back
+static int producer_main(void *arg) {
+  auto *ctx = static_cast<AppContext *>(arg);
+  array<rte_mbuf *, BURST_SIZE> rx_bufs{};
+
+  while (g_running.load(memory_order_relaxed)) {
+  }
+  return 0;
+}
+
+static int consumer_main(void *arg) {}
 
 int main() {
   // BufferPool pool(POOL_SIZE);
