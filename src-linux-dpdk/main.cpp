@@ -45,7 +45,7 @@ constexpr uint32_t NUM_MBUFS = 8191;    // 2^13 - 1
 constexpr uint32_t MBUF_CACHE_SIZE = 250;
 constexpr uint16_t BURST_SIZE = 32;
 constexpr bool ECHO_MODE =
-    true; // true = RTT echo benchmark, false = 5M burst benchmark
+    false; // true = RTT echo benchmark, false = 5M burst benchmark
 static atomic<bool> g_running{true};
 
 static void handle_signal(int) { g_running.store(false, memory_order_relaxed); }

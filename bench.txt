@@ -32,3 +32,14 @@ received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 
 
 run 3: move packet to ring buffer, marketpacket has the extra info instead of PacketSlot,  batch recv + + SO_BUSY_POLL
 received: 5000000 | gaps: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 1526.74 | avg_internal_lat_ns: 357.122 | p50_ns: 314 | p99_ns: 838 | p99.9_ns: 1027 | max_ns: 18207 | avg_e2e_lat_ns(invalid/ignore): 3.68931e+12
+
+
+run 4: dpdk 
+received: 4999151 | gaps: 4397 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 1742.86 | avg_internal_lat_ns: 361.944 | p50_ns: 342 | p99_ns: 704 | p99.9_ns: 1076 | max_ns: 15596 | avg_e2e_lat_ns(invalid/ignore): 9.48486e+11
+
+
+run 5: sender ping pongs requests, just sender to producer, echo mode = true 
+ samples: 100000 | timeouts: 0 | avg_rtt_us: 31.016 | p50_rtt_us: 30.033 (one-way ~15.0165 us) | p99_rtt_us: 44.104 | p99.9_rtt_us: 52.877 | max_rtt_us: 134.47
+
+ run 6: same as 5, echo false, 5M burst, and timing the receiver side 
+ received: 5000000 | gaps: 0 | out_of_order: 0 | corrupted: 0 | ring_full_spins: 0 | inter_pkt_ns: 1585.05 | avg_internal_lat_ns: 366.781 | p50_ns: 340 | p99_ns: 697 | p99.9_ns: 1049 | max_ns: 59119 | avg_e2e_lat_ns(invalid/ignore): 9.49043e+11
