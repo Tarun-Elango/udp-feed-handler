@@ -21,22 +21,22 @@
 #include <rte_udp.h>
 
 #include "packet.hpp"
-#include "rte_mbuf_core.h"
+// #include "rte_mbuf_core.h"
 
 // linux
 // g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra src-linux/main.cpp -o
 // handler dpdk bench full burst + occational burst
 
-static void pin_thread_to_core(int core_id) {
-  cpu_set_t cpuset;
-  CPU_ZERO(&cpuset);
-  CPU_SET(core_id, &cpuset);
-  int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
-  if (rc != 0) {
-    std::cerr << "Failed to pin thread to core " << core_id << ": " << rc
-              << "\n";
-  }
-}
+// static void pin_thread_to_core(int core_id) {
+//   cpu_set_t cpuset;
+//   CPU_ZERO(&cpuset);
+//   CPU_SET(core_id, &cpuset);
+//   int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t),
+//   &cpuset); if (rc != 0) {
+//     std::cerr << "Failed to pin thread to core " << core_id << ": " << rc
+//               << "\n";
+//   }
+// }
 using namespace std;
 constexpr uint16_t LISTEN_PORT = 9000;
 constexpr uint16_t RX_RING_SIZE = 1024;
@@ -44,7 +44,8 @@ constexpr uint16_t TX_RING_SIZE = 1024; // dummy not neede
 constexpr uint32_t NUM_MBUFS = 8191;    // 2^13 - 1
 constexpr uint32_t MBUF_CACHE_SIZE = 250;
 constexpr uint16_t BURST_SIZE = 32;
-
+constexpr bool ECHO_MODE =
+    true; // true = RTT echo benchmark, false = 5M burst benchmark
 static atomic<bool> g_running{true};
 
 static void handle_signal(int) { g_running.store(false, memory_order_relaxed); }
@@ -232,6 +233,51 @@ static inline bool extract_udp_payload(rte_mbuf *m, uint16_t target_port,
   return true;
 }
 
+static inline bool echo_udp_packet(uint16_t port_id, rte_mbuf *m,
+                                   uint16_t target_port) {
+  const uint8_t *payload = nullptr;
+  uint16_t payload_len = 0;
+  if (!extract_udp_payload(m, target_port, payload, payload_len)) {
+    return false;
+  }
+  if (payload_len != sizeof(MarketPacket)) {
+    return false;
+  }
+
+  // Validate MarketPacket header (same check as consumer)
+  const auto *pkt = reinterpret_cast<const MarketPacket *>(payload);
+  if (pkt->magic != PACKET_MAGIC || pkt->version != PACKET_VERSION) {
+    return false;
+  }
+
+  // 1. Swap Ethernet MAC addresses (reply goes back to AWS VPC router MAC)
+  auto *eth = rte_pktmbuf_mtod(m, rte_ether_hdr *);
+  swap(eth->src_addr, eth->dst_addr);
+
+  // 2. Swap IPv4 addresses & recompute IP header checksum
+  auto *ip = rte_pktmbuf_mtod_offset(m, rte_ipv4_hdr *, sizeof(rte_ether_hdr));
+  const uint16_t ip_hdr_len = rte_ipv4_hdr_len(ip);
+  rte_be32_t tmp_ip = ip->src_addr;
+  ip->src_addr = ip->dst_addr;
+  ip->dst_addr = tmp_ip;
+  ip->time_to_live = 64;
+  ip->hdr_checksum = 0;
+  ip->hdr_checksum = rte_ipv4_cksum(ip);
+
+  // 3. Swap UDP ports & recompute UDP checksum
+  auto *udp = rte_pktmbuf_mtod_offset(m, rte_udp_hdr *,
+                                      sizeof(rte_ether_hdr) + ip_hdr_len);
+  rte_be16_t tmp_port = udp->src_port;
+  udp->src_port = udp->dst_port;
+  udp->dst_port = tmp_port;
+  udp->dgram_cksum = 0;
+  udp->dgram_cksum = rte_ipv4_udptcp_cksum(ip, udp);
+  // 4. Clear stale RX flags and transmit directly from the same mbuf
+  m->ol_flags = 0;
+  const uint16_t sent = rte_eth_tx_burst(port_id, 0, &m, 1);
+  return sent == 1; // If true, DPDK TX now owns & frees 'm' automatically
+}
+
 // configure the secondary ENA NIC with 1 rx queue(connect rx queue in user
 // space to nix ), add to our hugepage buffer pool and receives packets
 static bool init_dpdk_port(uint16_t port_id, rte_mempool *mbuf_pool) {
@@ -291,6 +337,14 @@ static int producer_main(void *arg) {
     if (nb_rx == 0) {
       continue;
     }
+    if constexpr (ECHO_MODE) {
+      for (uint16_t i = 0; i < nb_rx; ++i) {
+        if (!echo_udp_packet(ctx->port_id, rx_bufs[i], LISTEN_PORT)) {
+          rte_pktmbuf_free(rx_bufs[i]); // Only free if TX didn't take ownership
+        }
+      }
+      continue;
+    }
 
     const uint64_t ts = now_ns();
     uint16_t processed = 0;
@@ -345,7 +399,7 @@ static int consumer_main(void *arg) {
   uint64_t expected_seq = 1;
   uint64_t total_internal_lat_ns = 0;
   uint64_t total_e2e_lat_ns = 0;
-
+  uint64_t out_of_order = 0;
   while (g_running.load(memory_order_relaxed)) {
     const PacketSlot *slot = ctx->ring.try_peek_ptr();
     if (!slot) {
@@ -364,10 +418,12 @@ static int consumer_main(void *arg) {
         start = parsed_ts;
       }
 
-      if (pkt.seq > expected_seq) {
+      if (pkt.seq < expected_seq) {
+        ++out_of_order; // Late / reordered packet; don't rewind expected_seq
+      } else {
         gaps += (pkt.seq - expected_seq);
+        expected_seq = pkt.seq + 1;
       }
-      expected_seq = pkt.seq + 1;
 
       const uint64_t internal_lat = parsed_ts - pkt.recv_ts;
       const uint64_t e2e_lat = parsed_ts - pkt.timestamp_ns;
@@ -393,6 +449,7 @@ static int consumer_main(void *arg) {
         const uint64_t max_ns = ctx->latencies[n - 1];
 
         cout << "received: " << count << " | gaps: " << gaps
+             << " | out_of_order: " << out_of_order
              << " | corrupted: " << corrupted << " | ring_full_spins: "
              << ctx->ring_full_spins.load(memory_order_relaxed)
              << " | inter_pkt_ns: " << inter_pkt_ns
