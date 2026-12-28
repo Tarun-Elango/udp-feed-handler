@@ -6,9 +6,9 @@
 
 inline void cpu_relax() {
 #if defined(__aarch64__) || defined(__arm64__)
-    asm volatile("yield" ::: "memory");
+  asm volatile("yield" ::: "memory");
 #else
-    asm volatile("pause" ::: "memory");
+  asm volatile("pause" ::: "memory");
 #endif
 }
 
@@ -27,8 +27,8 @@ struct alignas(64) MarketPacket { // place each obj at place divisble by 64
   uint32_t symbol_id;
   uint32_t qty;
   uint16_t msg_type;
-  u_int16_t version;
-  u_int8_t side;        // b or s
+  uint16_t version;
+  uint8_t side; // b or s
   uint8_t pad[7];
   uint64_t recv_ts;
   int32_t recv_len;
@@ -48,7 +48,7 @@ inline uint64_t now_ns() {
 }
 
 inline void busy_wait_until(uint64_t target_ns) {
-    while (now_ns() < target_ns) {
-        cpu_relax();
-    }
+  while (now_ns() < target_ns) {
+    cpu_relax();
+  }
 }

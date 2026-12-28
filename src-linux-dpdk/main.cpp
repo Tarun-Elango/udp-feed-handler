@@ -41,7 +41,7 @@ using namespace std;
 constexpr uint16_t LISTEN_PORT = 9000;
 constexpr uint16_t RX_RING_SIZE = 1024;
 constexpr uint16_t TX_RING_SIZE = 1024; // dummy not neede
-constexpr uint32_t NUM_BUFS = 8191;     // 2^13 - 1
+constexpr uint32_t NUM_MBUFS = 8191;    // 2^13 - 1
 constexpr uint32_t MBUF_CACHE_SIZE = 250;
 constexpr uint16_t BURST_SIZE = 32;
 
@@ -170,34 +170,8 @@ private:
   size_t cache_head_{0};
 };
 
-// class BufferPool {
-// public:
-//     explicit BufferPool(size_t num_slots): slots_(num_slots){
-//         // touch all
-//         for (auto &slot: slots_){
-//             slot.len = 0;
-//             slot.data[0]= byte{0};
-//         }
-//     }
-//     size_t size() const {
-//         return slots_.size();
-//     }
-//     //note operator[] allows class to have obj[input] functionality
-
-//     // returned ref can be modified
-//     PacketSlot& operator[](size_t idx) {
-//         return slots_[idx];
-//     }
-//     // read only
-//     const  PacketSlot& operator[](size_t idx) const {
-//         return slots_[idx];
-//     }
-// private:
-//     vector<PacketSlot> slots_;
-// };
-
 struct AppContext {
-  RingBuffer<PacketSlot, POOL_SIZE>;
+  RingBuffer<PacketSlot, POOL_SIZE> &ring;
   vector<uint64_t> &latencies;
   atomic<uint64_t> &ring_full_spins;
   uint16_t port_id;
@@ -311,228 +285,197 @@ static int producer_main(void *arg) {
   array<rte_mbuf *, BURST_SIZE> rx_bufs{};
 
   while (g_running.load(memory_order_relaxed)) {
+    // get 32 packets from nic mem, no sys call
+    const uint16_t nb_rx =
+        rte_eth_rx_burst(ctx->port_id, 0, rx_bufs.data(), BURST_SIZE);
+    if (nb_rx == 0) {
+      continue;
+    }
+
+    const uint64_t ts = now_ns();
+    uint16_t processed = 0;
+    while (processed < nb_rx) {
+      size_t head = 0;
+      size_t space = 0;
+      while ((space = ctx->ring.try_prepare_write_batch(nb_rx - processed,
+                                                        head)) == 0) {
+        if (!g_running.load(memory_order_relaxed)) {
+          rte_pktmbuf_free_bulk(rx_bufs.data(), nb_rx);
+          return 0;
+        }
+        ctx->ring_full_spins.fetch_add(1, memory_order_relaxed);
+        cpu_relax();
+      }
+
+      size_t written = 0;
+      for (size_t i = 0; i < space && processed < nb_rx; ++i, ++processed) {
+        const uint8_t *payload = nullptr;
+        uint16_t payload_len = 0;
+
+        if (!extract_udp_payload(rx_bufs[processed], LISTEN_PORT, payload,
+                                 payload_len)) {
+          continue;
+        }
+
+        PacketSlot &slot = ctx->ring.slot_at(head + written);
+        if (payload_len == sizeof(MarketPacket)) {
+          memcpy(&slot.pkt, payload, sizeof(MarketPacket));
+        }
+        slot.pkt.recv_ts = ts;
+        slot.pkt.recv_len = static_cast<int32_t>(payload_len);
+        ++written;
+      }
+
+      if (written > 0) {
+        ctx->ring.commit_write_batch(written);
+      }
+    }
+    rte_pktmbuf_free_bulk(rx_bufs.data(), nb_rx);
   }
   return 0;
 }
 
-static int consumer_main(void *arg) {}
+static int consumer_main(void *arg) {
+  auto *ctx = static_cast<AppContext *>(arg);
 
-int main() {
-  // BufferPool pool(POOL_SIZE);
-  // RingBuffer<uint32_t, POOL_SIZE> ring;
+  uint64_t count = 0;
+  uint64_t start = 0;
+  uint64_t gaps = 0;
+  uint64_t corrupted = 0;
+  uint64_t expected_seq = 1;
+  uint64_t total_internal_lat_ns = 0;
+  uint64_t total_e2e_lat_ns = 0;
+
+  while (g_running.load(memory_order_relaxed)) {
+    const PacketSlot *slot = ctx->ring.try_peek_ptr();
+    if (!slot) {
+      continue;
+    }
+    const MarketPacket &pkt = slot->pkt;
+    bool done = false;
+
+    if (pkt.recv_len != static_cast<int32_t>(sizeof(MarketPacket)) ||
+        pkt.magic != PACKET_MAGIC || pkt.version != PACKET_VERSION) {
+      ++corrupted;
+    } else {
+      const uint64_t parsed_ts = now_ns();
+      ++count;
+      if (count == 1) {
+        start = parsed_ts;
+      }
+
+      if (pkt.seq > expected_seq) {
+        gaps += (pkt.seq - expected_seq);
+      }
+      expected_seq = pkt.seq + 1;
+
+      const uint64_t internal_lat = parsed_ts - pkt.recv_ts;
+      const uint64_t e2e_lat = parsed_ts - pkt.timestamp_ns;
+      total_internal_lat_ns += internal_lat;
+      total_e2e_lat_ns += e2e_lat;
+      if (count <= ctx->latencies.size()) {
+        ctx->latencies[count - 1] = internal_lat;
+      }
+
+      if (pkt.seq >= 5000000) {
+        const uint64_t total_ns = parsed_ts - start;
+        const double inter_pkt_ns =
+            (count > 1) ? static_cast<double>(total_ns) / (count - 1) : 0.0;
+        const double avg_internal_ns =
+            static_cast<double>(total_internal_lat_ns) / count;
+        const double avg_e2e_ns = static_cast<double>(total_e2e_lat_ns) / count;
+
+        const size_t n = min<size_t>(count, ctx->latencies.size());
+        sort(ctx->latencies.begin(), ctx->latencies.begin() + n);
+        const uint64_t p50_ns = ctx->latencies[(n - 1) * 50 / 100];
+        const uint64_t p99_ns = ctx->latencies[(n - 1) * 99 / 100];
+        const uint64_t p999_ns = ctx->latencies[(n - 1) * 999 / 1000];
+        const uint64_t max_ns = ctx->latencies[n - 1];
+
+        cout << "received: " << count << " | gaps: " << gaps
+             << " | corrupted: " << corrupted << " | ring_full_spins: "
+             << ctx->ring_full_spins.load(memory_order_relaxed)
+             << " | inter_pkt_ns: " << inter_pkt_ns
+             << " | avg_internal_lat_ns: " << avg_internal_ns
+             << " | p50_ns: " << p50_ns << " | p99_ns: " << p99_ns
+             << " | p99.9_ns: " << p999_ns << " | max_ns: " << max_ns
+             << " | avg_e2e_lat_ns(invalid/ignore): " << avg_e2e_ns << "\n";
+        done = true;
+      }
+    }
+
+    ctx->ring.consume();
+    if (done) {
+      g_running.store(false, memory_order_relaxed);
+      break;
+    }
+  }
+  return 0;
+}
+int main(int argc, char **argv) {
+  signal(SIGINT, handle_signal);
+  signal(SIGTERM, handle_signal);
+
+  // 1. boot dpdk
+  if (rte_eal_init(argc, argv) < 0) {
+    cerr << "Failed to init DPDK\n";
+    return 1;
+  }
+  if (rte_eth_dev_count_avail() == 0) {
+    cerr << "No DPDK Ethernet ports found ";
+    rte_eal_cleanup();
+    return 1;
+  }
+
+  // picj the 2 cores
+  unsigned prod_lcore = RTE_MAX_LCORE;
+  unsigned cons_lcore = RTE_MAX_LCORE;
+  unsigned lcore_id = 0;
+  RTE_LCORE_FOREACH_WORKER(lcore_id) {
+    if (prod_lcore == RTE_MAX_LCORE) {
+      prod_lcore = lcore_id;
+    } else if (cons_lcore == RTE_MAX_LCORE) {
+      cons_lcore = lcore_id;
+      break;
+    }
+  }
+  if (prod_lcore == RTE_MAX_LCORE || cons_lcore == RTE_MAX_LCORE) {
+    cerr << "Need at least 3 lcores (e.g., pass -l 0,1,2 --main-lcore 0)\n";
+    rte_eal_cleanup();
+    return 1;
+  }
+
+  // allocate hugepage memory pool for nic packets
+  rte_mempool *mbuf_pool =
+      rte_pktmbuf_pool_create("MBUF_POOL", NUM_MBUFS, MBUF_CACHE_SIZE, 0,
+                              RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
+  if (!mbuf_pool) {
+    cerr << "Failed to create mbuf pool\n";
+    rte_eal_cleanup();
+    return 1;
+  }
+
+  // start first dpdk port
+  const uint16_t port_id = rte_eth_find_next(0);
+  if (!init_dpdk_port(port_id, mbuf_pool)) {
+    rte_eal_cleanup();
+    return 1;
+  }
+  // setup exiisting ring buffer
   RingBuffer<PacketSlot, POOL_SIZE> ring;
   constexpr size_t MAX_SAMPLES = 5'000'000;
   vector<uint64_t> latencies(MAX_SAMPLES, 0);
+  atomic<uint64_t> ring_full_spins{0};
 
-  // create udp socket
-  int sock = socket(AF_INET, SOCK_DGRAM, 0);
-  if (sock < 0) {
-    cerr << "Failed to create socket";
-    return 1;
-  }
+  AppContext ctx{ring, latencies, ring_full_spins, port_id};
+  // lauch producer and consumer
+  rte_eal_remote_launch(producer_main, &ctx, prod_lcore);
+  rte_eal_remote_launch(consumer_main, &ctx, cons_lcore);
+  rte_eal_mp_wait_lcore();
 
-  // socket timeout
-  timeval tv{};
-  tv.tv_sec = 0;
-  tv.tv_usec = 100'000; // 100ms
-  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-  // increase kernel udp receiver buffer
-  int rcvbuf = 4 * 1024 * 1024; // 4MB
-  setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-
-  int busy_poll_us = 50;
-  if (setsockopt(sock, SOL_SOCKET, SO_BUSY_POLL, &busy_poll_us,
-                 sizeof(busy_poll_us)) < 0) {
-    perror("setsockopt SO_BUSY_POLL");
-  }
-#ifdef SO_PREFER_BUSY_POLL
-  int prefer_busy_poll = 1;
-  if (setsockopt(sock, SOL_SOCKET, SO_PREFER_BUSY_POLL, &prefer_busy_poll,
-                 sizeof(prefer_busy_poll)) < 0) {
-    perror("setsockopt SO_PREFER_BUSY_POLL");
-  }
-#endif
-
-  // bind to localhost: 9000
-  sockaddr_in addr{}; // ipv4 socket addr struct
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(9000); // host to net
-  addr.sin_addr.s_addr =
-      htonl(INADDR_ANY); // hot to net long, loopback to 127.0.0.1
-
-  // bind socket addr to socket
-  if (::bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
-    cerr << "failed to bind socket";
-    return 1;
-  }
-
-  cout << "listening on 127.0.0.1:9000..."
-       << ", with packet size = " << sizeof(MarketPacket) << endl;
-
-  // 64 byte raw buffer on stack, with memory address matching market packet
-  // alignment alignas(MarketPacket) byte raw_buffer[sizeof(MarketPacket)];
-
-  atomic<bool> running{true};
-  atomic<uint64_t> ring_full_sings{0};
-
-  thread producer([&] {
-    pin_thread_to_core(1);
-
-    constexpr size_t BATCH_SIZE = 16;
-    array<mmsghdr, BATCH_SIZE> msgs{}; // one per packet: points to its iovec;
-                                       // kernel writes msg_len (bytes received)
-    array<iovec, BATCH_SIZE> iovs{};   // one per packet: where to put it
-                                       // (iov_base) and max size (iov_len)
-
-    for (size_t i = 0; i < BATCH_SIZE; ++i) {
-      msgs[i].msg_hdr.msg_iov = &iovs[i];
-      msgs[i].msg_hdr.msg_iovlen = 1;
-    }
-
-    // waiting
-    while (running.load(memory_order_relaxed)) {
-      size_t head = 0;
-      size_t batch = 0;
-
-      while ((batch = ring.try_prepare_write_batch(BATCH_SIZE, head)) == 0) {
-        if (!running.load(memory_order_relaxed)) {
-          return;
-        }
-        ring_full_sings.fetch_add(1, memory_order_relaxed);
-        cpu_relax();
-      }
-
-      for (size_t i = 0; i < batch; ++i) {
-        iovs[i].iov_base = &ring.slot_at(head + i).pkt;
-        iovs[i].iov_len = sizeof(MarketPacket);
-        msgs[i].msg_hdr.msg_flags = 0;
-        msgs[i].msg_len = 0;
-      }
-
-      const int n = recvmmsg(sock, msgs.data(), static_cast<unsigned>(batch),
-                             MSG_WAITFORONE, nullptr);
-      if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-          continue; // head_ didn't advance, retry
-        }
-        running.store(false, memory_order_relaxed);
-        break;
-      }
-      if (n == 0) {
-        continue;
-      }
-
-      const uint64_t ts = now_ns();
-      for (int i = 0; i < n; ++i) {
-        PacketSlot &slot = ring.slot_at(head + static_cast<size_t>(i));
-        slot.pkt.recv_ts = ts;
-        slot.pkt.recv_len = static_cast<int32_t>(msgs[i].msg_len);
-      }
-      ring.commit_write_batch(static_cast<size_t>(n));
-      // PacketSlot* slot = nullptr;
-      // while(!(slot = ring.try_prepare_write())){
-      //     if (!running.load(memory_order_relaxed)){
-      //         return;
-      //     }
-      //     ring_full_sings.fetch_add(1, memory_order_relaxed);
-      //     cpu_relax();
-      // }
-      // const ssize_t n = recvfrom(sock, &slot->pkt, sizeof(MarketPacket), 0,
-      // nullptr, nullptr); if (n<0){
-      //     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-      //           continue; // head_ didn't advance, next iteration reuses same
-      //           slot
-      //       }
-      //       break;
-      // }
-      // slot->pkt.recv_ts = now_ns();
-      // slot->pkt.recv_len = static_cast<int32_t>(n);
-      // ring.commit_write();
-    }
-  });
-
-  thread consumer([&] {
-    pin_thread_to_core(2);
-    uint64_t count = 0;
-    uint64_t start = 0;
-    uint64_t gaps = 0;
-    uint64_t corrupted = 0;
-    uint64_t expected_seq = 1;
-    uint64_t total_internal_lat_ns = 0; // recvfrom -> parsed
-    uint64_t total_e2e_lat_ns = 0;      // sender   -> parsed
-
-    while (running.load(memory_order_relaxed)) {
-      const PacketSlot *slot = ring.try_peek_ptr();
-      if (!slot) {
-        // cpu_relax();
-        continue;
-      }
-      const MarketPacket &pkt = slot->pkt;
-      bool done = false;
-      if (pkt.recv_len != static_cast<int32_t>(sizeof(MarketPacket)) ||
-          pkt.magic != PACKET_MAGIC || pkt.version != PACKET_VERSION) {
-        ++corrupted;
-      } else {
-
-        const uint64_t parsed_ts = now_ns();
-        ++count;
-        if (count == 1) {
-
-          start = parsed_ts;
-        }
-
-        if (pkt.seq > expected_seq) {
-          gaps += (pkt.seq - expected_seq);
-        }
-        expected_seq = pkt.seq + 1;
-        const uint64_t internal_lat = parsed_ts - pkt.recv_ts;
-        const uint64_t e2e_lat = parsed_ts - pkt.timestamp_ns;
-        total_internal_lat_ns += internal_lat;
-        total_e2e_lat_ns += e2e_lat;
-        if (count <= latencies.size()) {
-          latencies[count - 1] = internal_lat;
-        }
-
-        if (pkt.seq >= 5000000) {
-          const uint64_t total_ns = parsed_ts - start;
-          const double inter_pkt_ns =
-              (count > 1) ? static_cast<double>(total_ns) / (count - 1) : 0.0;
-          const double avg_internal_ns =
-              static_cast<double>(total_internal_lat_ns) / count;
-          const double avg_e2e_ns =
-              static_cast<double>(total_e2e_lat_ns) / count;
-
-          const size_t n = min<size_t>(count, latencies.size());
-          sort(latencies.begin(), latencies.begin() + n);
-          const uint64_t p50_ns = latencies[(n - 1) * 50 / 100];
-          const uint64_t p99_ns = latencies[(n - 1) * 99 / 100];
-          const uint64_t p999_ns = latencies[(n - 1) * 999 / 1000];
-          const uint64_t max_ns = latencies[n - 1];
-
-          cout << "received: " << count << " | gaps: " << gaps
-               << " | corrupted: " << corrupted << " | ring_full_spins: "
-               << ring_full_sings.load(memory_order_relaxed)
-               << " | inter_pkt_ns: " << inter_pkt_ns
-               << " | avg_internal_lat_ns: " << avg_internal_ns
-               << " | p50_ns: " << p50_ns << " | p99_ns: " << p99_ns
-               << " | p99.9_ns: " << p999_ns << " | max_ns: " << max_ns
-               << " | avg_e2e_lat_ns(invalid/ignore): " << avg_e2e_ns << "\n";
-          done = true;
-        }
-      }
-
-      ring.consume();
-      if (done) {
-        running.store(false, memory_order_relaxed);
-        break;
-      }
-    }
-  });
-
-  producer.join();
-  consumer.join();
-
-  close(sock);
+  // cleanup
+  rte_eth_dev_stop(port_id);
+  rte_eth_dev_close(port_id);
+  rte_eal_cleanup();
   return 0;
 }
