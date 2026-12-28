@@ -19,4 +19,4 @@ implemented
 TESTS: 
 - 5M burst test: 0 drops, ~630k packets per sec
 - internal latency (producer to ring to consumer): p50 340ns, p99 697ns, p99.9 1.05us
-ping pong test (sender to producer nic back to sender): 0 drops, p50 30.0us, p99 44.1us, p99.9 52.9us
+- ping pong test (sender to producer nic back to sender): 0 drops, p50 30.0us, p99 44.1us, p99.9 52.9us
